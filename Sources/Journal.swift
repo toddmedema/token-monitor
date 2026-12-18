@@ -186,7 +186,9 @@ struct EntryID: Hashable {
 final class IDCodec {
     private static let hexDigits = Array("0123456789abcdef".utf8)
     private var spilled: [String] = []
-    private var spillNumber: [String: UInt64] = [:]
+    /// Keyed by UTF-8 bytes, because Swift treats "e\u{301}" and "\u{e9}" as the
+    /// same String and SQLite compares them as different ids.
+    private var spillNumber: [[UInt8]: UInt64] = [:]
 
     /// Ids that needed a number. Zero while the journal only holds UUIDs.
     var spillCount: Int { spilled.count }
@@ -252,10 +254,11 @@ final class IDCodec {
 
     private func spill(_ s: String) -> EntryID {
         if s.isEmpty { return .none }
-        if let n = spillNumber[s] { return EntryID(hi: 0, lo: n) }
+        let key = Array(s.utf8)
+        if let n = spillNumber[key] { return EntryID(hi: 0, lo: n) }
         spilled.append(s)
         let n = UInt64(spilled.count)
-        spillNumber[s] = n
+        spillNumber[key] = n
         return EntryID(hi: 0, lo: n)
     }
 }
