@@ -10,8 +10,14 @@ struct Pricing: Codable, Equatable {
 }
 
 enum Paths {
+    /// `TOKEN_MONITOR_APP_SUPPORT` moves config and state elsewhere, so a test
+    /// run can't touch the real ones (`HOME` doesn't: the home directory comes
+    /// from the user database).
     static var appSupport: String {
-        FileManager.default.homeDirectoryForCurrentUser.path
+        if let e = ProcessInfo.processInfo.environment["TOKEN_MONITOR_APP_SUPPORT"], !e.isEmpty {
+            return e
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.path
             + "/Library/Application Support/TokenMonitor"
     }
     static var configFile: String { appSupport + "/config.json" }
