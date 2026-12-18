@@ -257,7 +257,7 @@ case "--doctor":
     exit(doctor())
 case "--selftest":
     guard args.count >= 2 else {
-        print("usage: TokenMonitor --selftest <corpus.jsonl> [tokenizer.json]")
+        print("usage: BionicTokenMonitor --selftest <corpus.jsonl> [tokenizer.json]")
         exit(2)
     }
     exit(selftest(args[1], args.count >= 3 ? args[2] : nil))

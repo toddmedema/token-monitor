@@ -98,8 +98,9 @@ heuristic fallback for models that ship none.
    request; the "today" row covers the whole day. Both update as requests
    finish, since neither source reports progress mid-request. The today figure
    is wall-clock based, so a request left open while the Mac slept lowers it.
-5. **Money** — estimated $ = input tokens × input price + output tokens ×
-   output price, per model, with a `_default` fallback. For local models this
+5. **Money** — estimated $ uses input and output prices where the server log
+   provides prompt-token counts. Journal-only calls lack prompt counts, so
+   their estimate includes generated-token cost only. For local models this
    is a comparison aid, not a billing figure.
 6. **Persistence** — config and scan state live in
    `~/Library/Application Support/TokenMonitor/` (`config.json`,
@@ -115,8 +116,9 @@ heuristic fallback for models that ship none.
 ## Build & run
 
 ```sh
-./build.sh                 # build BionicTokenMonitor.app and launch it
+./build.sh                 # build Bionic Token Monitor.app and launch it
 ./build.sh --no-open       # build only
+./package.sh               # build plus versioned ZIP download package
 ```
 
 The app runs in the menu bar (no Dock icon). Quit from the power icon at the
@@ -125,16 +127,16 @@ to it forces a full journal rescan.
 
 The binary is ad-hoc codesigned (not notarized). On your own machine that's
 fine; if you copy the app to another Mac, Gatekeeper will ask — right-click →
-Open, or `xattr -dr com.apple.quarantine BionicTokenMonitor.app`.
+Open, or `xattr -dr com.apple.quarantine "Bionic Token Monitor.app"`.
 
 ### Releasing a new version
 
-1. Bump `CFBundleShortVersionString` in `build.sh` (the app reads its version
-   from the bundle — no other code changes needed).
-2. Update `version.json` in the repo to the same version and push.
-3. Build, then zip the bundle:
-   `ditto -c -k --sequesterRsrc --keepParent BionicTokenMonitor.app BionicTokenMonitor.zip`
-4. `gh release create vX.Y.Z BionicTokenMonitor.zip --title "vX.Y.Z" --notes "..."`
+1. Bump `APP_VERSION` in `build.sh` and set `version.json` to the same version.
+2. Run `./package.sh`. It creates `Bionic-Token-Monitor-X.Y.Z.zip`, containing
+   `Bionic Token Monitor.app`, plus the legacy `BionicTokenMonitor.zip` alias
+   used by older installed versions.
+3. Publish both ZIP assets with the release:
+   `gh release create vX.Y.Z Bionic-Token-Monitor-X.Y.Z.zip BionicTokenMonitor.zip --title "vX.Y.Z" --notes "..."`
 
 Existing users then see the new version in About → Check for Updates and can
 self-update in place.
@@ -144,7 +146,7 @@ self-update in place.
 The same binary doubles as a CLI tool:
 
 ```sh
-BIN=BionicTokenMonitor.app/Contents/MacOS/BionicTokenMonitor
+BIN="Bionic Token Monitor.app/Contents/MacOS/BionicTokenMonitor"
 
 $BIN --doctor        # check Bionic root, journal layout, tokenizers, state
 $BIN --dump          # one scan + derived stats as JSON (validation/baselines)

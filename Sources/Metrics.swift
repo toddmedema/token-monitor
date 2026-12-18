@@ -707,18 +707,28 @@ final class Scanner {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
         let journalTs = sortedEntryTimes()
+        var pricedJournalCalls = Set<Int>()
         let windowMs = Int64(dedupWindowSec * 1000)
 
         for c in completions {
             let ts = Int64(c.ts.timeIntervalSince1970 * 1000)
-            // Already counted by the journal?
+            // Already counted by the journal? Each journal entry stands for at most
+            // one completion: the first unclaimed one within the window, by binary search.
             var lo = 0
             var hi = journalTs.count
             while lo < hi {
                 let mid = (lo + hi) / 2
                 if journalTs[mid] < ts - windowMs { lo = mid + 1 } else { hi = mid }
             }
-            if lo < journalTs.count, journalTs[lo] <= ts + windowMs { continue }
+            var j = lo
+            while j < journalTs.count, journalTs[j] <= ts + windowMs, pricedJournalCalls.contains(j) { j += 1 }
+            if j < journalTs.count, journalTs[j] <= ts + windowMs {
+                // Journal entries include generated tokens but not the prompt;
+                // use the server log to add the missing input-token estimate.
+                pricedJournalCalls.insert(j)
+                s.valueUSD += Double(c.prompt) / 1_000_000 * config.inputPerM(c.model ?? "api")
+                continue
+            }
 
             let model = c.model ?? "api"
             let tps = c.tps > 0 ? c.tps : (c.seconds > 0 ? Double(c.tokens) / c.seconds : 0)
@@ -759,7 +769,8 @@ final class Scanner {
 
             s.recent.append(RecentCall(ts: ts, model: model, tokens: c.tokens,
                                        gap: -1, tps: tps))
-            s.valueUSD += Double(c.tokens) / 1_000_000 * config.outputPerM(model)
+            s.valueUSD += Double(c.prompt) / 1_000_000 * config.inputPerM(model)
+                + Double(c.tokens) / 1_000_000 * config.outputPerM(model)
         }
 
         s.recent.sort { $0.ts > $1.ts }

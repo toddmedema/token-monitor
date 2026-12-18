@@ -15,7 +15,7 @@ import sys
 def main():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     app = (sys.argv[1] if len(sys.argv) > 1 else
-           os.path.join(repo, "TokenMonitor.app", "Contents", "MacOS", "TokenMonitor"))
+           os.path.join(repo, "Bionic Token Monitor.app", "Contents", "MacOS", "BionicTokenMonitor"))
     corpus = sys.argv[2] if len(sys.argv) > 2 else os.path.join(repo, "corpus.jsonl")
     models_root = os.environ.get(
         "TOKEN_MONITOR_MODELS_ROOT", os.path.expanduser("~/.lmstudio/models"))

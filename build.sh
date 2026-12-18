@@ -1,9 +1,11 @@
 #!/bin/bash
-# Build Token Monitor. Usage: ./build.sh [--no-open]
+# Build Bionic Token Monitor. Usage: ./build.sh [--no-open]
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="BionicTokenMonitor.app"
+APP_NAME="Bionic Token Monitor"
+APP_VERSION="1.0.3"
+APP="$APP_NAME.app"
 BIN="$APP/Contents/MacOS/BionicTokenMonitor"
 
 rm -rf "$APP"
@@ -41,12 +43,7 @@ swiftc -O -target arm64-apple-macosx13.0 \
 cp build-tmp/BionicTokenMonitor "$BIN"
 chmod 755 "$BIN"
 
-# Ad-hoc code signing: gives the app a stable local identity so macOS can
-# manage it as a login item and persist privacy permissions across launches.
-xattr -cr "$APP" 2>/dev/null || true
-codesign --force --sign - "$BIN"
-
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -54,17 +51,17 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.annindyadas.tokenmonitor</string>
     <key>CFBundleName</key>
-    <string>BionicTokenMonitor</string>
+    <string>$APP_NAME</string>
     <key>CFBundleDisplayName</key>
-    <string>Bionic Token Monitor</string>
+    <string>$APP_NAME</string>
     <key>CFBundleExecutable</key>
     <string>BionicTokenMonitor</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.3</string>
+    <string>$APP_VERSION</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -74,6 +71,12 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+
+# Sign the completed bundle so Info.plist and all resources are sealed by the
+# signature. Signing only the executable before writing Info.plist produces an
+# invalid bundle signature on current macOS.
+xattr -cr "$APP" 2>/dev/null || true
+codesign --force --sign - "$APP"
 
 echo "Built $BIN"
 if [ "${1:-}" != "--no-open" ]; then

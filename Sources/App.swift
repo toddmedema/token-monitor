@@ -297,7 +297,7 @@ final class Engine: ObservableObject {
         }
 
         // Sort: active first, then by last usage, then alphabetical
-        var sortedModels = allModels.values.sorted { a, b in
+        let sortedModels = allModels.values.sorted { a, b in
             let aa = a.active ? 0 : 1
             let bb = b.active ? 0 : 1
             if aa != bb { return aa < bb }
@@ -1658,8 +1658,10 @@ final class UpdateController: ObservableObject {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
     }
 
-    private let versionURL = URL(string: "https://raw.githubusercontent.com/annindyadas/token-monitor/main/version.json")!
-    private let downloadURL = URL(string: "https://github.com/annindyadas/token-monitor/releases/latest/download/BionicTokenMonitor.zip")!
+    private let versionURL = URL(string: "https://raw.githubusercontent.com/annindyadas/bionic-token-monitor/main/version.json")!
+    private func downloadURL(for version: String) -> URL? {
+        URL(string: "https://github.com/annindyadas/bionic-token-monitor/releases/latest/download/Bionic-Token-Monitor-\(version).zip")
+    }
 
     func checkForUpdates() {
         state = .checking
@@ -1672,7 +1674,8 @@ final class UpdateController: ObservableObject {
                 }
                 guard let data,
                       let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let remote = json["version"] as? String, !remote.isEmpty else {
+                      let remote = json["version"] as? String,
+                      remote.range(of: #"^\d+(\.\d+)*$"#, options: .regularExpression) != nil else {
                     self.state = .error("Unable to fetch the latest version")
                     return
                 }
@@ -1686,6 +1689,11 @@ final class UpdateController: ObservableObject {
     }
 
     func downloadAndInstall() {
+        guard case let .available(version) = state,
+              let downloadURL = downloadURL(for: version) else {
+            state = .error("No valid update is available")
+            return
+        }
         state = .downloading
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory
@@ -1727,15 +1735,34 @@ final class UpdateController: ObservableObject {
                         return
                     }
 
-                    // Replace the running app in place (keeps login item and
-                    // permission paths valid), then relaunch it.
-                    let target = URL(fileURLWithPath: Bundle.main.bundlePath)
-                    try fm.removeItem(at: target)
-                    try fm.moveItem(at: appURL, to: target)
+                    // Install under the product's display name, including for
+                    // users upgrading from the old BionicTokenMonitor.app name.
+                    let current = URL(fileURLWithPath: Bundle.main.bundlePath)
+                    let target = current.deletingLastPathComponent()
+                        .appendingPathComponent("Bionic Token Monitor.app")
+                    if target.path != current.path && fm.fileExists(atPath: target.path) {
+                        self.state = .error("Bionic Token Monitor.app already exists beside this app")
+                        try? fm.removeItem(at: tempDir)
+                        return
+                    }
+
+                    // Move the old bundle aside first so a failed install can
+                    // restore it; then remove the backup after the new bundle
+                    // is in place.
+                    let backup = current.deletingLastPathComponent()
+                        .appendingPathComponent(".BionicTokenMonitor-Update-" + UUID().uuidString + ".app")
+                    try fm.moveItem(at: current, to: backup)
+                    do {
+                        try fm.moveItem(at: appURL, to: target)
+                    } catch {
+                        try? fm.moveItem(at: backup, to: current)
+                        throw error
+                    }
+                    try? fm.removeItem(at: backup)
 
                     let relauncher = Process()
-                    relauncher.executableURL = URL(fileURLWithPath: "/bin/sh")
-                    relauncher.arguments = ["-c", "sleep 1 && open \"\(target.path)\""]
+                    relauncher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    relauncher.arguments = ["-n", target.path]
                     try relauncher.run()
                     NSApplication.shared.terminate(nil)
                 } catch {
@@ -1768,7 +1795,7 @@ struct AboutView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // v1.0.1: content block vertically centered in the tab
+            // Keep the About content centered while the update action stays at the bottom.
             Spacer()
 
             VStack(spacing: 8) {
