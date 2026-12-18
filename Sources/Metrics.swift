@@ -300,18 +300,19 @@ final class Scanner {
     /// Assistant entries reuse the cached `entries` value (identical part set).
     /// Results are cached in `state.contextTokens` — BPE is O(n²) per piece, so
     /// re-counting a 460-entry chain every 1.5 s tick is not an option.
-    private func contextTokens(for e: EntryRecord, model: String?,
+    private func contextTokens(for e: EntryRecord, id: EntryID, model: String?,
                                in journal: JournalCache) throws -> Int {
-        if let c = state.contextTokens[e.id] { return c }
+        let key = journal.string(id)
+        if let c = state.contextTokens[key] { return c }
         // Same part set as the usage counter — reuse the cache when present.
-        if e.role == "assistant", let n = state.entries[e.id]?.tokens {
-            state.contextTokens[e.id] = n
+        if e.role == .assistant, let n = state.entries[key]?.tokens {
+            state.contextTokens[key] = n
             return n
         }
-        guard let parts = try journal.parts(of: e.id) else { return 0 }
-        if e.role == "assistant" {
+        guard let parts = try journal.parts(of: id) else { return 0 }
+        if e.role == .assistant {
             let n = tokenize(parts, model: model).tokens
-            state.contextTokens[e.id] = n
+            state.contextTokens[key] = n
             return n
         }
         var total = 0
@@ -334,7 +335,7 @@ final class Scanner {
                 total += 1000   // rough vision-token estimate; images are rare in journals
             }
         }
-        state.contextTokens[e.id] = total
+        state.contextTokens[key] = total
         return total
     }
 
@@ -398,15 +399,14 @@ final class Scanner {
             do {
                 try journal.refresh()
                 let sessions = journal.sessions
-                var entries = journal.entries
                 spans += journalSpans(journal, since: spansSince)
                 // With several sessions in parallel, the one the status FSM
                 // follows is often idle while others wait on their model.
                 // Go by the message's own time: `updated_timestamp` can stay
                 // hours old on a session that is still working.
                 anyGenerating = anyGenerating || sessions.contains { s in
-                    guard let e = lastMessageEntry(from: s.head, entries: entries),
-                          e.role == "user" || e.role == "tool" else { return false }
+                    guard let e = journal.lastMessage(from: journal.id(s.head)),
+                          e.role == .user || e.role == .tool else { return false }
                     return (e.ts ?? 0) >= activeSince
                 }
 
@@ -429,16 +429,17 @@ final class Scanner {
                     guard let head = s.head, !head.isEmpty, state.frontiers[key] != head else {
                         continue
                     }
-                    let chain = try journal.checkedWalk(head: head, frontier: state.frontiers[key])
-                    entries = journal.entries
+                    let chain = try journal.checkedWalk(
+                        head: journal.id(head), frontier: state.frontiers[key].map { journal.id($0) })
                     var lastTs = state.lastTs[key]
-                    for id in chain.reversed() {   // chronological
-                        guard let e = entries[id] else { continue }
+                    for entryID in chain.reversed() {   // chronological
+                        guard let e = journal.record(entryID) else { continue }
                         let prevTs = lastTs
                         if let ts = e.ts { lastTs = ts }
-                        guard e.type == "message", e.role == "assistant",
+                        let id = journal.string(entryID)
+                        guard e.kind == .message, e.role == .assistant,
                               state.entries[id] == nil, let ts = e.ts,
-                              let parts = try journal.parts(of: id) else { continue }
+                              let parts = try journal.parts(of: entryID) else { continue }
                         let (tokens, reasoning, exact) = tokenize(parts, model: s.model)
                         var gapSec = -1.0
                         if let pt = prevTs { gapSec = Double(ts - pt) / 1000.0 }
@@ -484,11 +485,11 @@ final class Scanner {
         // Live-status FSM (BUILD-PROMPT 3.2)
         var phase = LivePhase.idle
         if let s = fsmSession, let journal = fsmJournal,
-           let e = lastMessageEntry(from: s.head, entries: journal.entries) {
+           let e = journal.lastMessage(from: journal.id(s.head)) {
             switch e.role {
-            case "assistant":
+            case .assistant:
                 phase = e.hasToolCall ? .toolRunning : .idle
-            case "user", "tool":
+            case .user, .tool:
                 phase = .generating
             default:
                 phase = .idle
@@ -506,11 +507,10 @@ final class Scanner {
             } else {
                 let cacheCountBefore = state.contextTokens.count
                 do {
-                    let entries = journal.entries
                     var total = 0
-                    for id in walkChain(head: head, frontier: nil, entries: entries) {
-                        guard let e = entries[id], e.type == "message" else { continue }
-                        total += try contextTokens(for: e, model: s.model, in: journal)
+                    for id in journal.walk(head: journal.id(head), frontier: nil) {
+                        guard let e = journal.record(id), e.kind == .message else { continue }
+                        total += try contextTokens(for: e, id: id, model: s.model, in: journal)
                     }
                     contextUsed = total
                     contextMemo = (journal.revision, s.id, head, s.model, total)
@@ -537,11 +537,10 @@ final class Scanner {
         let key = SpanKey(revision: journal.revision, since: since,
                           maxGap: config.maxGapSecondsForSpeed, maxTps: config.maxPlausibleTps)
         if let m = spanMemo[journal.path], m.key == key { return m.spans }
-        let entries = journal.entries
         let spans: [ServerLog.Span] = journal.replyIDs.compactMap { id in
-            guard let e = entries[id], let tokens = e.generatedTokens, tokens > 0,
+            guard let e = journal.record(id), let tokens = e.generatedTokens, tokens > 0,
                   let ts = e.ts, ts >= since,
-                  let startTs = lastMessageEntry(from: e.prev, entries: entries)?.ts,
+                  let startTs = journal.lastMessage(from: e.prev)?.ts,
                   let seconds = speedGap(tokens: tokens, gapSec: Double(ts - startTs) / 1000)
             else { return nil }
             return ServerLog.Span(end: Date(timeIntervalSince1970: Double(ts) / 1000),

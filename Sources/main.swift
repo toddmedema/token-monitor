@@ -159,6 +159,8 @@ func doctor() -> Int32 {
     }
     var totalSessions = 0
     var totalEntries = 0
+    var spilledIDs = 0
+    var mismatchedIDs = 0
     var knownModels = Set<String>()
     var layoutOK = true
     var projCount = 0
@@ -169,11 +171,13 @@ func doctor() -> Int32 {
         do {
             let reader = try JournalReader(dbPath: db)
             let sessions = try reader.sessions()
-            let entries = try reader.loadEntries()
+            let check = try reader.checkEntries()
             totalSessions += sessions.count
-            totalEntries += entries.count
+            totalEntries += check.entries
+            spilledIDs += check.spilled
+            mismatchedIDs += check.mismatched
             for s in sessions { if let m = s.model { knownModels.insert(m) } }
-            print("  project \(name.prefix(8)): \(sessions.count) sessions, \(entries.count) entries")
+            print("  project \(name.prefix(8)): \(sessions.count) sessions, \(check.entries) entries")
         } catch {
             layoutOK = false
             fail("project \(name.prefix(8)): \(error)")
@@ -188,6 +192,11 @@ func doctor() -> Int32 {
         fail("journal layout changed — update Journal.swift")
         return 1
     }
+    if mismatchedIDs > 0 {
+        fail("\(mismatchedIDs) entry id(s) do not survive being packed into 128 bits")
+        return 1
+    }
+    ok("entry ids pack into 128 bits and back unchanged (\(spilledIDs) kept as text; expected 0)")
 
     let apiStr = config.apiBase
     print("api:     " + apiStr + "/api/v0/models")

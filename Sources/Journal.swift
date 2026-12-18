@@ -21,6 +21,12 @@ struct SQLiteRow {
     func text(_ i: Int32) -> String? { sqlite3_column_text(stmt, i).map { String(cString: $0) } }
     func byteCount(_ i: Int32) -> Int { Int(sqlite3_column_bytes(stmt, i)) }
 
+    /// The id in column `i`, nil when it is NULL.
+    func entryID(_ i: Int32, _ codec: IDCodec) -> EntryID? {
+        guard let bytes = sqlite3_column_text(stmt, i) else { return nil }
+        return codec.id(bytes: bytes, count: byteCount(i))
+    }
+
     /// 64-bit digest of the raw bytes in `range`, for noticing that a row
     /// changed without keeping or decoding it. Every step is a bijection of the
     /// running value, so a change confined to one 8-byte word always shows.
@@ -157,44 +163,145 @@ struct SessionInfo: Equatable {
     var model: String?
 }
 
-/// An entry's place in the chain plus what live status and speed need from it.
-/// Message text stays in the journal (see `JournalCache.parts`).
-struct EntryRecord {
-    var id: String
-    var prev: String?
-    var redirectTo: String?
-    var type: String
-    var ts: Int64?
-    var role: String?
-    var hasToolCall: Bool
-    /// Bionic's token count for a reply a model actually produced. Absent on
-    /// other entries, including the copies made when history is rewritten.
-    var generatedTokens: Int? = nil
+/// A journal entry id as two words. The 36-character String it replaces costs
+/// 80 bytes of heap and a longer hash, and the cache holds one or two per entry.
+///
+/// Ids the journal writes are lowercase UUIDs, which convert both ways. Anything
+/// else (none has been seen) is kept by the cache's `IDCodec`, which numbers it;
+/// the first word of such an id is 0, as it is for none of the UUIDs (see `parse`).
+struct EntryID: Hashable {
+    var hi: UInt64
+    var lo: UInt64
 
-    /// nil when `json` isn't a JSON object.
-    init?(id: String, prev: String?, redirectTo: String?, json: String) {
+    /// "", and the previous or redirect id of a row where that is NULL.
+    static let none = EntryID(hi: 0, lo: 0)
+    /// The id of a row where that is NULL.
+    static let null = EntryID(hi: 0, lo: .max)
+
+    var isEmpty: Bool { self == .none }
+}
+
+/// Converts ids between `String` and `EntryID`. One per journal, since it holds
+/// the numbers for ids that aren't plain UUIDs.
+final class IDCodec {
+    private static let hexDigits = Array("0123456789abcdef".utf8)
+    private var spilled: [String] = []
+    private var spillNumber: [String: UInt64] = [:]
+
+    /// Ids that needed a number. Zero while the journal only holds UUIDs.
+    var spillCount: Int { spilled.count }
+
+    func id(of s: String?) -> EntryID {
+        guard var s, !s.isEmpty else { return .none }
+        if let id = s.withUTF8({ $0.count == 36 ? IDCodec.parse($0.baseAddress!) : nil }) { return id }
+        return spill(s)
+    }
+
+    /// `bytes` as SQLite hands them over: `count` bytes of text.
+    func id(bytes: UnsafePointer<UInt8>, count: Int) -> EntryID {
+        if count == 36, let id = IDCodec.parse(bytes) { return id }
+        // Read as a C string, which is how ids were read before.
+        return spill(String(cString: bytes))
+    }
+
+    func string(_ id: EntryID) -> String {
+        if id.hi == 0 {
+            // Numbers are 1-based. 0 is "", and `.null` has no string.
+            let i = Int(truncatingIfNeeded: id.lo) - 1
+            return spilled.indices.contains(i) ? spilled[i] : ""
+        }
+        return String(unsafeUninitializedCapacity: 36) { out in
+            var o = 0
+            for nibble in 0..<32 {
+                if o == 8 || o == 13 || o == 18 || o == 23 {
+                    out[o] = UInt8(ascii: "-")
+                    o += 1
+                }
+                let word = nibble < 16 ? id.hi : id.lo
+                out[o] = IDCodec.hexDigits[Int((word >> UInt64(60 - 4 * (nibble & 15))) & 0xF)]
+                o += 1
+            }
+            return 36
+        }
+    }
+
+    /// 36 bytes, lowercase hex with dashes after the 8th, 12th, 16th and 20th
+    /// digit. nil for anything else, and for a first word of 0, which is left to
+    /// the numbered ids so that no two ids share a value.
+    private static func parse(_ p: UnsafePointer<UInt8>) -> EntryID? {
+        var hi: UInt64 = 0
+        var lo: UInt64 = 0
+        var digits = 0
+        for i in 0..<36 {
+            let c = p[i]
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                guard c == UInt8(ascii: "-") else { return nil }
+                continue
+            }
+            let v: UInt64
+            switch c {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): v = UInt64(c - UInt8(ascii: "0"))
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): v = UInt64(c - UInt8(ascii: "a") + 10)
+            default: return nil
+            }
+            if digits < 16 { hi = hi << 4 | v } else { lo = lo << 4 | v }
+            digits += 1
+        }
+        return hi == 0 ? nil : EntryID(hi: hi, lo: lo)
+    }
+
+    private func spill(_ s: String) -> EntryID {
+        if s.isEmpty { return .none }
+        if let n = spillNumber[s] { return EntryID(hi: 0, lo: n) }
+        spilled.append(s)
+        let n = UInt64(spilled.count)
+        spillNumber[s] = n
+        return EntryID(hi: 0, lo: n)
+    }
+}
+
+/// An entry's place in the chain plus what live status and speed need from it,
+/// in 40 bytes. Message text stays in the journal (see `JournalCache.parts`).
+struct EntryRecord {
+    enum Kind: UInt8 { case invalid, other, message, redirect }
+    enum Role: UInt8 { case none, user, assistant, tool, other }
+
+    var prev: EntryID = .none
+    var rowid: Int64 = 0
+    private var created: Int64 = .min
+    /// Bionic's token count for a reply a model actually produced; 0 on other
+    /// entries, including the copies made when history is rewritten.
+    var tokens: UInt32 = 0
+    /// `invalid` when the row's JSON isn't an object.
+    var kind: Kind = .invalid
+    var role: Role = .none
+    var hasToolCall = false
+
+    var ts: Int64? { created == .min ? nil : created }
+    var generatedTokens: Int? { tokens > 0 ? Int(tokens) : nil }
+
+    init(rowid: Int64) { self.rowid = rowid }
+
+    /// nil when `json` isn't a JSON object. `prev` and `rowid` are left to the caller.
+    init?(json: String) {
         guard let j = jsonObject(json) else { return nil }
         let type = j["type"] as? String ?? ""
-        var ts: Int64?
-        if let n = j["createdTimestamp"] as? NSNumber { ts = n.int64Value }
-        var role: String?
-        var hasToolCall = false
-        if type == "message", let m = j["message"] as? [String: Any] {
-            role = m["role"] as? String
+        if let n = j["createdTimestamp"] as? NSNumber { created = n.int64Value }
+        kind = type == "message" ? .message : type == "redirect" ? .redirect : .other
+        if kind == .message, let m = j["message"] as? [String: Any] {
+            switch m["role"] as? String {
+            case nil: role = .none
+            case "user": role = .user
+            case "assistant": role = .assistant
+            case "tool": role = .tool
+            default: role = .other
+            }
             hasToolCall = messageParts(j).contains { ($0["type"] as? String) == "toolCallRequest" }
         }
-        var generatedTokens: Int?
-        if role == "assistant", let context = j["context"] as? [String: Any] {
-            generatedTokens = (context["self"] as? NSNumber)?.intValue
+        if role == .assistant, let context = j["context"] as? [String: Any],
+           let n = (context["self"] as? NSNumber)?.intValue, n > 0 {
+            tokens = UInt32(min(n, Int(UInt32.max)))
         }
-        self.id = id
-        self.prev = prev
-        self.redirectTo = redirectTo
-        self.type = type
-        self.ts = ts
-        self.role = role
-        self.hasToolCall = hasToolCall
-        self.generatedTokens = generatedTokens
     }
 }
 
@@ -207,63 +314,6 @@ private func messageParts(_ entry: [String: Any]) -> [[String: Any]] {
     guard entry["type"] as? String == "message",
           let m = entry["message"] as? [String: Any] else { return [] }
     return (m["parts"] as? [[String: Any]]) ?? []
-}
-
-/// Walks the chain backwards from `head` applying the redirect splice rule
-/// (BUILD-PROMPT 3.1, verified 2026-11-25): a redirect node R splices a replaced
-/// entry — the effective entry is R.redirect_to_id, and the walk continues from
-/// the target's predecessor (the old `from` entry is dead and never emitted).
-/// Returns effective entry ids in REVERSE-chronological order, stopping at
-/// `frontier` (exclusive) or the start of the chain. `visit` is told every id
-/// whose record the walk consults.
-func walkChain(head: String, frontier: String?, entries: [String: EntryRecord],
-               visit: (String) -> Void = { _ in }) -> [String] {
-    var out: [String] = []
-    var seen = Set<String>()
-    var cur = head
-    while !cur.isEmpty, !seen.contains(cur) {
-        if cur == frontier { break }
-        seen.insert(cur)
-        visit(cur)
-        guard let e = entries[cur] else { break }
-        if e.type == "redirect", let to = e.redirectTo, !to.isEmpty {
-            var target = to
-            var hops = 0
-            visit(target)
-            while let t = entries[target], t.type == "redirect",
-                  let nt = t.redirectTo, !nt.isEmpty, hops < 8 {
-                target = nt
-                hops += 1
-                visit(target)
-            }
-            if target != frontier, !seen.contains(target) {
-                out.append(target)
-                seen.insert(target)
-            }
-            cur = entries[target]?.prev ?? ""
-        } else {
-            out.append(cur)
-            cur = e.prev ?? ""
-        }
-    }
-    return out
-}
-
-/// The most recent `message` entry in a chain (for the live-status FSM), redirect-aware.
-func lastMessageEntry(from head: String?, entries: [String: EntryRecord]) -> EntryRecord? {
-    var cur = head ?? ""
-    var hops = 0
-    while !cur.isEmpty, hops < 200 {
-        hops += 1
-        guard let e = entries[cur] else { return nil }
-        if e.type == "redirect", let to = e.redirectTo, !to.isEmpty {
-            cur = to
-            continue
-        }
-        if e.type == "message" { return e }
-        cur = e.prev ?? ""
-    }
-    return nil
 }
 
 /// Model parsed from each session's JSON, kept while the JSON is unchanged.
@@ -335,20 +385,28 @@ final class JournalReader {
         try require(["id", "previous_id", "redirect_to_id", "entry_json"], in: "chat_entries")
     }
 
-    /// Every entry, read once (`--doctor`). The app keeps a `JournalCache`.
-    func loadEntries() throws -> [String: EntryRecord] {
+    /// Parses every entry once (`--doctor`; the app keeps a `JournalCache`), and
+    /// checks that each id, previous id and redirect id comes back unchanged from
+    /// `EntryID`. `spilled` is how many of them needed a number, expected 0.
+    func checkEntries() throws -> (entries: Int, spilled: Int, mismatched: Int) {
         try checkEntryLayout()
-        var out: [String: EntryRecord] = [:]
+        let codec = IDCodec()
+        var entries = 0
+        var mismatched = 0
         try db.each("SELECT id, previous_id, redirect_to_id, entry_json FROM chat_entries") { r in
             autoreleasepool {
-                if let id = r.text(0), let json = r.text(3),
-                   let e = EntryRecord(id: id, prev: r.text(1), redirectTo: r.text(2), json: json) {
-                    out[id] = e
+                for i in Int32(0)..<3 {
+                    if let text = r.text(i), let id = r.entryID(i, codec), codec.string(id) != text {
+                        mismatched += 1
+                    }
+                }
+                if r.text(0) != nil, let json = r.text(3), EntryRecord(json: json) != nil {
+                    entries += 1
                 }
             }
             return true
         }
-        return out
+        return (entries, codec.spillCount, mismatched)
     }
 }
 
@@ -371,8 +429,8 @@ final class JournalReader {
 ///
 /// A schema change (VACUUM renumbers rows, migrations rewrite them), a replaced
 /// file, or a file written without a new data version (a lone checkpoint, a
-/// copy over it) gets every row re-read at once. Rows are compared by digest,
-/// so only those that differ are parsed again.
+/// copy over it) gets every row re-read at once. Rows are compared by id and
+/// digest, so only those that differ are parsed again.
 final class JournalCache {
     static var tailRows = 200
     static var sweepBytes = 4 << 20
@@ -380,8 +438,8 @@ final class JournalCache {
     static let fullReadRows = 5_000
 
     private struct Row {
-        var id: String?
-        var idDigest: UInt64
+        /// `.null` when the id column is NULL.
+        var id: EntryID
         var digest: UInt64
     }
 
@@ -410,10 +468,13 @@ final class JournalCache {
 
     let path: String
     private(set) var sessions: [SessionInfo] = []
-    private(set) var entries: [String: EntryRecord] = [:]
+    /// Every row that has an id, by id. A row whose JSON isn't an object is here
+    /// too, as `.invalid`, so that its id still maps to its row.
+    private var entries: [EntryID: EntryRecord] = [:]
     /// Ids of replies carrying a token count, so that finding them doesn't mean
     /// going through all entries.
-    private(set) var replyIDs: Set<String> = []
+    private(set) var replyIDs: Set<EntryID> = []
+    let codec = IDCodec()
     /// Changes whenever `sessions` or `entries` do. Unique across caches.
     private(set) var revision = 0
 
@@ -424,8 +485,7 @@ final class JournalCache {
     private var dataVersion: Int64 = 0
     private var schemaVersion: Int64 = 0
     private var rows: [Int64: Row] = [:]
-    private var rowidByID: [String: Int64] = [:]
-    private var redirects: [Int64: String] = [:]
+    private var redirects: [Int64: EntryID] = [:]
     /// No cached row has a higher rowid.
     private var maxRowid = Int64.min
     private var fullRead = false
@@ -463,22 +523,93 @@ final class JournalCache {
         do { try reader?.db.each("COMMIT") { _ in true } } catch { disconnect() }
     }
 
-    /// `walkChain`, with every record it consults checked against the journal
+    /// `walk`, with every record it consults checked against the journal
     /// first. For walks whose results are kept: those must not rest on a row the
     /// rolling re-read hasn't reached yet.
-    func checkedWalk(head: String, frontier: String?) throws -> [String] {
+    func checkedWalk(head: EntryID, frontier: EntryID?) throws -> [EntryID] {
         while true {
-            var visited: [String] = []
-            let chain = walkChain(head: head, frontier: frontier, entries: entries) { visited.append($0) }
+            var visited: [EntryID] = []
+            let chain = walk(head: head, frontier: frontier) { visited.append($0) }
             guard unswept > 0, try reread(ids: visited) else { return chain }
         }
     }
 
+    func id(_ s: String?) -> EntryID { codec.id(of: s) }
+    func string(_ id: EntryID) -> String { codec.string(id) }
+
+    /// The entry, unless there is none or its JSON wasn't an object.
+    func record(_ id: EntryID) -> EntryRecord? {
+        guard let e = entries[id], e.kind != .invalid else { return nil }
+        return e
+    }
+
+    /// Where a redirect entry points; nil for any other entry, and for a
+    /// redirect without a target.
+    private func redirectTarget(_ e: EntryRecord) -> EntryID? {
+        guard e.kind == .redirect, let to = redirects[e.rowid], !to.isEmpty else { return nil }
+        return to
+    }
+
+    /// Walks the chain backwards from `head` applying the redirect splice rule
+    /// (BUILD-PROMPT 3.1, verified 2026-11-25): a redirect node R splices a replaced
+    /// entry — the effective entry is R.redirect_to_id, and the walk continues from
+    /// the target's predecessor (the old `from` entry is dead and never emitted).
+    /// Returns effective entry ids in REVERSE-chronological order, stopping at
+    /// `frontier` (exclusive) or the start of the chain. `visit` is told every id
+    /// whose record the walk consults.
+    func walk(head: EntryID, frontier: EntryID?, visit: (EntryID) -> Void = { _ in }) -> [EntryID] {
+        var out: [EntryID] = []
+        var seen = Set<EntryID>()
+        var cur = head
+        while !cur.isEmpty, !seen.contains(cur) {
+            if cur == frontier { break }
+            seen.insert(cur)
+            visit(cur)
+            guard let e = record(cur) else { break }
+            if let to = redirectTarget(e) {
+                var target = to
+                var hops = 0
+                visit(target)
+                while let t = record(target), let next = redirectTarget(t), hops < 8 {
+                    target = next
+                    hops += 1
+                    visit(target)
+                }
+                if target != frontier, !seen.contains(target) {
+                    out.append(target)
+                    seen.insert(target)
+                }
+                cur = record(target)?.prev ?? .none
+            } else {
+                out.append(cur)
+                cur = e.prev
+            }
+        }
+        return out
+    }
+
+    /// The most recent `message` entry in a chain (for the live-status FSM), redirect-aware.
+    func lastMessage(from head: EntryID) -> EntryRecord? {
+        var cur = head
+        var hops = 0
+        while !cur.isEmpty, hops < 200 {
+            hops += 1
+            guard let e = record(cur) else { return nil }
+            if let to = redirectTarget(e) {
+                cur = to
+                continue
+            }
+            if e.kind == .message { return e }
+            cur = e.prev
+        }
+        return nil
+    }
+
     /// Message parts of one entry, read from the journal on demand.
-    func parts(of id: String) throws -> [[String: Any]]? {
+    func parts(of id: EntryID) throws -> [[String: Any]]? {
         guard let reader else { throw JournalError.dbOpen("not open") }
         var json: String?
-        try reader.db.each("SELECT entry_json FROM chat_entries WHERE id = ?", bind: id) { r in
+        try reader.db.each("SELECT entry_json FROM chat_entries WHERE id = ?", bind: codec.string(id)) { r in
             json = r.text(0)
             return false
         }
@@ -554,7 +685,6 @@ final class JournalCache {
         if rows.isEmpty {
             let n = Int(try db.int("SELECT count(*) FROM chat_entries"))
             rows.reserveCapacity(n)
-            rowidByID.reserveCapacity(n)
             entries.reserveCapacity(n)
         }
         try read(db, "", covering: Int64.min...Int64.max)
@@ -577,13 +707,13 @@ final class JournalCache {
         var back = JournalCache.tailRows
         var from = Int64.min
         while true {
-            var found: (rowid: Int64, idDigest: UInt64)?
+            var found: (rowid: Int64, id: EntryID)?
             try db.each("SELECT rowid, id FROM chat_entries ORDER BY rowid DESC LIMIT 1 OFFSET \(back)") { r in
-                found = (r.int(0), r.digest(1...1))
+                found = (r.int(0), r.entryID(1, codec) ?? .null)
                 return false
             }
             guard let found else { break }
-            if rows[found.rowid]?.idDigest == found.idDigest {
+            if rows[found.rowid]?.id == found.id {
                 from = found.rowid
                 break
             }
@@ -602,7 +732,7 @@ final class JournalCache {
         try db.each("SELECT rowid, redirect_to_id FROM chat_entries WHERE redirect_to_id IS NOT NULL") { r in
             let rowid = r.int(0)
             seen.insert(rowid)
-            if redirects[rowid] != r.text(1) { stale.append(rowid) }
+            if redirects[rowid] != r.entryID(1, codec) { stale.append(rowid) }
             return true
         }
         stale += redirects.keys.filter { !seen.contains($0) }
@@ -616,7 +746,7 @@ final class JournalCache {
         try db.each("SELECT rowid, id FROM chat_entries") { r in
             let rowid = r.int(0)
             seen.insert(rowid)
-            if rows[rowid]?.idDigest != r.digest(1...1) { stale.append(rowid) }
+            if rows[rowid]?.id != (r.entryID(1, codec) ?? .null) { stale.append(rowid) }
             return true
         }
         forget(in: Int64.min...Int64.max, except: seen)
@@ -648,13 +778,13 @@ final class JournalCache {
     }
 
     /// Whether any of these entries differed from the cache.
-    private func reread(ids: [String]) throws -> Bool {
+    private func reread(ids: [EntryID]) throws -> Bool {
         guard let reader else { throw JournalError.dbOpen("not open") }
         let before = revision
-        try reader.db.lookup(JournalCache.select + "WHERE id = ?", ids) { id, r in
+        try reader.db.lookup(JournalCache.select + "WHERE id = ?", ids.map { codec.string($0) }) { key, r in
             if let r {
                 take(r)
-            } else if let rowid = rowidByID[id] {
+            } else if let rowid = entries[codec.id(of: key)]?.rowid {
                 forget(rowid)
             }
         }
@@ -680,36 +810,35 @@ final class JournalCache {
     /// Row columns as in `select`.
     private func take(_ r: SQLiteRow) {
         let rowid = r.int(0)
-        let idDigest = r.digest(1...1)
+        let id = r.entryID(1, codec)
         let digest = r.digest(2...4)
-        if let old = rows[rowid], old.idDigest == idDigest, old.digest == digest { return }
+        if let old = rows[rowid], old.id == (id ?? .null), old.digest == digest { return }
         forget(rowid)
-        let id = r.text(1)
-        if let id, let elsewhere = rowidByID[id] { forget(elsewhere) }
-        let redirect = r.text(3)
-        rows[rowid] = Row(id: id, idDigest: idDigest, digest: digest)
-        redirects[rowid] = redirect
+        if let id, let elsewhere = entries[id]?.rowid { forget(elsewhere) }
+        rows[rowid] = Row(id: id ?? .null, digest: digest)
+        redirects[rowid] = r.entryID(3, codec)
         maxRowid = max(maxRowid, rowid)
         bump()
         guard let id else { return }
-        rowidByID[id] = rowid
+        var record = EntryRecord(rowid: rowid)
         autoreleasepool {
-            guard let json = r.text(4),
-                  let e = EntryRecord(id: id, prev: r.text(2), redirectTo: redirect, json: json)
-            else { return }
-            entries[id] = e
-            if e.generatedTokens != nil { replyIDs.insert(id) }
+            if let json = r.text(4), var parsed = EntryRecord(json: json) {
+                parsed.rowid = rowid
+                parsed.prev = r.entryID(2, codec) ?? .none
+                record = parsed
+            }
         }
+        entries[id] = record
+        if record.tokens > 0 { replyIDs.insert(id) }
     }
 
     private func forget(_ rowid: Int64) {
         guard let row = rows.removeValue(forKey: rowid) else { return }
         redirects[rowid] = nil
         bump()
-        if let id = row.id, rowidByID[id] == rowid {
-            rowidByID[id] = nil
-            entries[id] = nil
-            replyIDs.remove(id)
+        if row.id != .null, entries[row.id]?.rowid == rowid {
+            entries[row.id] = nil
+            replyIDs.remove(row.id)
         }
     }
 
