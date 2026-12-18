@@ -223,6 +223,9 @@ final class Scanner {
     private func tokenizer(_ path: String) -> BPE? {
         if let t = tokenizers[path] { return t }
         let t = autoreleasepool { BPE(path) }
+        // Parsing the file builds tens of MB of Foundation objects that are freed
+        // again but would stay resident, since malloc keeps freed pages.
+        malloc_zone_pressure_relief(nil, 0)
         tokenizers.updateValue(t, forKey: path)
         return t
     }
@@ -348,7 +351,13 @@ final class Scanner {
 
     func scan() -> ScanResult {
         // Parsing leaves autoreleased objects behind; free them every time.
-        autoreleasepool { scanJournals() }
+        let result = autoreleasepool { scanJournals() }
+        // Reading a whole journal leaves tens of MB freed but still resident.
+        // That happens at launch or after a rewrite, never on an ordinary tick.
+        var fullRead = false
+        for journal in journals.values where journal.takeFullRead() { fullRead = true }
+        if fullRead { malloc_zone_pressure_relief(nil, 0) }
+        return result
     }
 
     private func scanJournals() -> ScanResult {

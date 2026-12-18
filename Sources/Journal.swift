@@ -376,6 +376,8 @@ final class JournalReader {
 final class JournalCache {
     static var tailRows = 200
     static var sweepBytes = 4 << 20
+    /// A full read of at least this many rows counts for `takeFullRead`.
+    static let fullReadRows = 5_000
 
     private struct Row {
         var id: String?
@@ -426,6 +428,7 @@ final class JournalCache {
     private var redirects: [Int64: String] = [:]
     /// No cached row has a higher rowid.
     private var maxRowid = Int64.min
+    private var fullRead = false
     private var sweepFrom = Int64.min
     /// Rows still to be re-read before all have been checked since the last commit.
     private var unswept = 0
@@ -558,6 +561,14 @@ final class JournalCache {
         maxRowid = rows.keys.max() ?? .min
         sweepFrom = .min
         unswept = 0
+        if rows.count >= JournalCache.fullReadRows { fullRead = true }
+    }
+
+    /// Whether every row was read since the last call, which leaves a lot of freed
+    /// memory behind for the caller to hand back.
+    func takeFullRead() -> Bool {
+        defer { fullRead = false }
+        return fullRead
     }
 
     private func readNewest(_ db: SQLiteRO) throws {

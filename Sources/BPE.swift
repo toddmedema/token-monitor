@@ -24,8 +24,10 @@ final class BPE {
     let regex: Regex<Substring>
     let addPrefixSpace: Bool
     private let useNFC: Bool
-    private let rank: [UInt64: Int]            // (tokenIdA << 32) | tokenIdB -> merge priority
-    private let pairToMerged: [UInt64: UInt32] // same key -> id of the merged token
+    /// (tokenIdA << 32) | tokenIdB -> (merge priority << 32) | id of the merged token.
+    /// One table rather than one per value: a table's size is mostly its key and
+    /// bucket overhead, and a piece needs both values for every pair it looks up.
+    private let merges: [UInt64: UInt64]
 
     init?(_ path: String) {
         guard
@@ -93,15 +95,12 @@ final class BPE {
         for (i, s) in ByteTable.table.enumerated() {
             str2id[s] = UInt32(i)
         }
-        var r: [UInt64: Int] = [:]
-        var p2m: [UInt64: UInt32] = [:]
-        r.reserveCapacity(pairs.count)
-        p2m.reserveCapacity(pairs.count)
+        var table: [UInt64: UInt64] = [:]
+        table.reserveCapacity(pairs.count)
         var nextId: UInt32 = 256
         for (i, (aStr, bStr)) in pairs.enumerated() {
             guard let a = str2id[aStr], let b = str2id[bStr] else { continue }
             let key = (UInt64(a) << 32) | UInt64(b)
-            r[key] = i
             let merged = aStr + bStr
             var mid = str2id[merged]
             if mid == nil {
@@ -109,10 +108,10 @@ final class BPE {
                 nextId &+= 1
                 str2id[merged] = mid
             }
-            p2m[key] = mid
+            // A repeated pair keeps its last priority and merge, as before.
+            table[key] = (UInt64(i) << 32) | UInt64(mid!)
         }
-        self.rank = r
-        self.pairToMerged = p2m
+        self.merges = table
     }
 
     /// Token count for `raw` with add_special_tokens == false.
@@ -141,8 +140,8 @@ final class BPE {
             let n = toks.count
             for i in 0..<(n - 1) {
                 let k = (UInt64(toks[i]) << 32) | UInt64(toks[i + 1])
-                if let r = rank[k], r < best {
-                    best = r
+                if let m = merges[k], Int(m >> 32) < best {
+                    best = Int(m >> 32)
                     found = true
                 }
             }
@@ -154,8 +153,8 @@ final class BPE {
             while i < n {
                 if i + 1 < n {
                     let k = (UInt64(toks[i]) << 32) | UInt64(toks[i + 1])
-                    if rank[k] == best, let mid = pairToMerged[k] {
-                        out.append(mid)
+                    if let m = merges[k], Int(m >> 32) == best {
+                        out.append(UInt32(truncatingIfNeeded: m))
                         i += 2
                         continue
                     }
