@@ -298,15 +298,19 @@ final class Engine: ObservableObject {
         contextMax = item.maxContextLength
     }
 
-    /// Prefer the loaded model with the most recent usage; else the first loaded one.
+    /// Prefer the loaded model with the largest context window (the "main"
+    /// model, not tiny extension/util models); break ties by most recent usage.
     private func bestLoaded() -> LiveModel.Item? {
         let loaded = live.loaded
         guard !loaded.isEmpty else { return nil }
         var best: LiveModel.Item?
+        var bestCtx = -1
         var bestTs: Int64 = 0
         for it in loaded {
+            let ctx = it.loadedContextLength ?? it.maxContextLength ?? 0
             let ts = models.first { $0.id == it.id }?.lastCallTs ?? 0
-            if ts > bestTs {
+            if ctx > bestCtx || (ctx == bestCtx && ts > bestTs) {
+                bestCtx = ctx
                 bestTs = ts
                 best = it
             }
@@ -706,6 +710,9 @@ struct OverviewView: View {
                 StatCard(title: "Calls today",
                          value: Engine.fmtInt(engine.callsToday),
                          icon: "text.bubble")
+                StatCard(title: "Context",
+                         value: contextCellString,
+                         icon: "memorychip")
                 topModelCell
                 StatCard(title: "Run time today",
                          value: engine.genSecToday > 0 ? Engine.fmtDuration(engine.genSecToday) : "—",
@@ -737,6 +744,19 @@ struct OverviewView: View {
               ? "No calls today"
               : engine.topModelToday + " · " + Engine.fmtInt(engine.topModelTokensToday)
                 + " tokens · " + topModelPctStr + "% of today")
+    }
+
+    /// "used / max" from the journal's current context tokens and the
+    /// loaded model's context window (restored from the 28 Dec local patch;
+    /// the upstream repo never rendered the Engine's context fields).
+    private var contextCellString: String {
+        if let max = engine.contextMax, max > 0 {
+            return Engine.fmtInt(engine.contextUsed ?? 0) + " / " + Engine.fmtInt(max)
+        }
+        if let used = engine.contextUsed {
+            return Engine.fmtInt(used)
+        }
+        return "—"
     }
 
     private var topModelPctStr: String {
